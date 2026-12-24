@@ -1,6 +1,6 @@
 {
   "name": "kernles",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Kernles from the command line: sign in, get today's spec, submit a program. Nothing else.",
   "author": "Divij Motwani and Pratyay Pandey",
   "license": "MIT",

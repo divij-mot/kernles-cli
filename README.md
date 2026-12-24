@@ -31,9 +31,10 @@ A token can submit and read your runs, and nothing else: it cannot change your a
 
 ## What it does
 
-- It talks to kernles.com only (or a site you name with `--site`, for development), over HTTPS, with Node's own
-  `fetch`. It has no dependencies and no install scripts.
-- It follows no redirects, and sends a token only to the site it was made for (`KERNLES_TOKEN` only to kernles.com, or localhost).
+- It talks to Kernles's API at api.kernles.com only (or one you name with `--site`, for development), over HTTPS,
+  with Node's own `fetch`. It has no dependencies and no install scripts.
+- It follows no redirects, and sends a token only to the site it was made for (`KERNLES_TOKEN` only to
+  api.kernles.com, or localhost).
 - It keeps your token in your config folder (`%APPDATA%\kernles` on Windows, `~/.config/kernles` elsewhere), readable
   by you alone.
 - It sends the one file you name as it is, writes only `spec.json`, `spec.md` and `machine.txt` (for `spec`), and runs

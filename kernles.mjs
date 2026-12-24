@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // kernles: Kernles from the command line. See README.md, or run `npx kernles --help`.
 //
-// What it does, so that you can check it: it talks to one site only (https://kernles.com unless you name another),
-// over HTTPS, with Node's own fetch and no dependencies. It follows no redirects and sends a token only to the site
-// it was made for. The token is kept in your user's config folder, readable by you alone. It reads the one file you
+// What it does, so that you can check it: it talks to one site only, Kernles's API (https://api.kernles.com unless you
+// name another), over HTTPS, with Node's own fetch and no dependencies. It follows no redirects and sends a token only
+// to the site it was made for. The token is kept in your user's config folder, readable by you alone. It reads the one file you
 // name and sends it as it is, writes only spec.json, spec.md and machine.txt (for `spec`), and runs nothing it receives.
 
 import { createHash } from "node:crypto";
@@ -12,7 +12,8 @@ import { homedir, hostname } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
-const SITE = "https://kernles.com";
+const SITE = "https://api.kernles.com"; // Kernles's API; the site itself is https://kernles.com
+const OLD_SITE = "https://kernles.com"; // where version 0.1.0 sent everything: a token saved for it is the API's
 const MAX_FILE = 1024 * 1024;
 const WINDOWS = process.platform === "win32";
 
@@ -23,7 +24,7 @@ const HELP = `Kernles from the command line.
   npx kernles submit FILE [--using TEXT]    submit a program to today's chip and wait for its result
   npx kernles logout                        forget the token kept here
 
-Options: --site URL (another site, for development), --no-wait (submit without waiting).
+Options: --site URL (another API, for development), --no-wait (submit without waiting).
 An agent can skip login and set KERNLES_TOKEN to a token made on its owner's account page.`;
 
 class Failed extends Error {}
@@ -55,7 +56,7 @@ function tokenFile() {
 
 function readToken(site) {
   if (process.env.KERNLES_TOKEN) {
-    // A token from the environment goes to kernles.com, or to this computer for development: never to another site.
+    // A token from the environment goes to Kernles's API, or to this computer for development: never to another site.
     if (site && site !== SITE && !isLocal(new URL(site))) throw new Failed(`KERNLES_TOKEN is sent only to ${SITE} (or localhost), not ${site}.`);
     return { token: process.env.KERNLES_TOKEN, site: site || SITE };
   }
@@ -66,6 +67,7 @@ function readToken(site) {
   try {
     saved = JSON.parse(readFileSync(file, "utf8"));
     saved.site = siteOf(saved.site);
+    if (saved.site === OLD_SITE) saved.site = SITE;
   } catch {
     throw new Failed(`${file} is damaged. Run: npx kernles login`);
   }
