@@ -31,6 +31,8 @@ class Failed extends Error {}
 // What a server sends is printed without control characters, so it cannot move the cursor or recolour the terminal.
 const clean = (text) => String(text).replace(/[\u0000-\u001f\u007f-\u009f]/g, "").slice(0, 500);
 
+const isLocal = (url) => ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+
 function siteOf(raw) {
   let url;
   try {
@@ -38,7 +40,7 @@ function siteOf(raw) {
   } catch {
     throw new Failed(`Not a site: ${raw}`);
   }
-  const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  const local = isLocal(url);
   if (url.protocol !== "https:" && !(url.protocol === "http:" && local)) throw new Failed("The site must use https://");
   if (url.pathname !== "/" || url.search || url.hash || url.username || url.password) throw new Failed("Give the site as https://name, nothing after it.");
   return url.origin;
@@ -52,7 +54,11 @@ function tokenFile() {
 }
 
 function readToken(site) {
-  if (process.env.KERNLES_TOKEN) return { token: process.env.KERNLES_TOKEN, site: site || SITE };
+  if (process.env.KERNLES_TOKEN) {
+    // A token from the environment goes to kernles.com, or to this computer for development: never to another site.
+    if (site && site !== SITE && !isLocal(new URL(site))) throw new Failed(`KERNLES_TOKEN is sent only to ${SITE} (or localhost), not ${site}.`);
+    return { token: process.env.KERNLES_TOKEN, site: site || SITE };
+  }
   const file = tokenFile();
   if (!existsSync(file)) throw new Failed("Not signed in. Run: npx kernles login");
   if (!WINDOWS && (statSync(file).mode & 0o077) !== 0) throw new Failed(`${file} can be read by others. Run: chmod 600 "${file}"`);
