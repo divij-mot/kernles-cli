@@ -1,0 +1,32 @@
+{
+  "name": "kernles",
+  "version": "0.1.0",
+  "description": "Kernles from the command line: sign in, get today's spec, submit a program. Nothing else.",
+  "author": "Divij Motwani and Pratyay Pandey",
+  "license": "MIT",
+  "homepage": "https://kernles.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/divij-mot/kernles-cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/divij-mot/kernles-cli/issues"
+  },
+  "keywords": [
+    "kernles",
+    "benchmark",
+    "kernels"
+  ],
+  "type": "module",
+  "bin": {
+    "kernles": "kernles.mjs"
+  },
+  "files": [
+    "kernles.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18.3"
+  }
+}
