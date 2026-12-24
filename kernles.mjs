@@ -5,14 +5,19 @@
 // name another), over HTTPS, with Node's own fetch and no dependencies. It follows no redirects and sends a token only
 // to the site it was made for. The token is kept in your user's config folder, readable by you alone. It reads the one file you
 // name and sends it as it is, writes only spec.json, spec.md and machine.txt (for `spec`), and runs nothing it receives.
+// To sign in, it opens kernles.com in your browser and waits on 127.0.0.1 for the browser to come back with a one-time
+// code, which it trades for a token with a secret that never leaves it (PKCE); or you paste a token made on the site.
 
-import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { homedir, hostname } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
-const SITE = "https://api.kernles.com"; // Kernles's API; the site itself is https://kernles.com
+const SITE = "https://api.kernles.com"; // Kernles's API
+const WEB = "https://kernles.com"; // its site, where the browser signs in
 const OLD_SITE = "https://kernles.com"; // where version 0.1.0 sent everything: a token saved for it is the API's
 const MAX_FILE = 1024 * 1024;
 const MAX_ANSWER = 8 * 1024 * 1024; // the largest answer read from the API (the spec is well under 1 MB)
@@ -20,7 +25,7 @@ const WINDOWS = process.platform === "win32";
 
 const HELP = `Kernles from the command line.
 
-  npx kernles login                         sign in: open the address shown, type the code, press Allow
+  npx kernles login                         sign in through your browser (or paste a token)
   npx kernles whoami                        who is signed in here, and today's runs used
   npx kernles spec [--dir DIR]              save today's spec.json, spec.md and machine.txt
   npx kernles submit FILE [--using TEXT]    submit a program to today's chip and wait for its result
@@ -132,27 +137,256 @@ async function today(site) {
 
 // Commands ---------------------------------------------------------------------------------------------
 
-async function login(site) {
-  site = site || SITE;
-  const start = await request(site, "/auth/device", { method: "POST", json: { client_name: `Kernles CLI on ${hostname().slice(0, 40)}` } });
-  if (start.status !== 200) throw new Failed(`Could not start signing in: ${reason(start.body, start.status)}`);
-  const { device_code, user_code, verification_uri, interval = 5, expires_in = 600 } = start.body;
-  console.log(`Open ${clean(verification_uri)}, signed in with X,`);
-  console.log(`type the code ${clean(user_code)} and press Allow.`);
-  let every = Math.min(Math.max(Number(interval) || 5, 1), 60) * 1000;
-  const until = Date.now() + Math.min(Number(expires_in) || 600, 900) * 1000;
-  while (Date.now() < until) {
-    await wait(every);
-    const { status, body } = await request(site, "/auth/device/token", { method: "POST", json: { device_code } });
-    if (status === 200) {
-      saveToken({ site, token: body.access_token });
-      console.log(`Signed in as ${clean(body.handle || "you")}.`);
+// Signing in ---------------------------------------------------------------------------------------------
+//
+// `login` opens kernles.com/cli in the browser with the SHA-256 of a secret made here (PKCE), and listens on 127.0.0.1
+// for the browser to come back with a one-time code; the code and the secret then get a token from the API. The code
+// is worth nothing without the secret, which never leaves this process. Meanwhile, or with no browser, a token made on
+// kernles.com/connect can be pasted at the terminal. The first to finish wins.
+
+const LOGIN_MINUTES = 10;
+const CODE = /^[A-Za-z0-9_-]{43}$/;
+const TOKEN = /^kl_[A-Za-z0-9_-]{16,200}$/;
+const ESCAPES = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b./g; // keys such as the arrows, and a terminal's paste markers
+
+/** The site whose pages go with an API: kernles.com for Kernles's own; another (development) serves both. */
+const webOf = (site) => (site === SITE ? WEB : site);
+
+/** What the CLI calls itself on the account's token list: "Kernles CLI on laptop" (ASCII, at most 60 characters). */
+const clientName = () => `Kernles CLI on ${hostname().replace(/[^A-Za-z0-9._-]/g, "").slice(0, 45) || "this computer"}`;
+
+class Stopped extends Failed {}
+
+/**
+ * Whether a browser can open on the screen of whoever is at this terminal. Not over SSH (it would open on the other
+ * computer, or not at all, and the other computer's 127.0.0.1 is not this one), nor on Linux without a display.
+ */
+function browserHere() {
+  if (process.env.SSH_CONNECTION || process.env.SSH_TTY) return false;
+  if (process.platform === "darwin" || WINDOWS) return true;
+  return Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY);
+}
+
+// For the CLI's own tests only (cli/test, e2e/backend.spec.ts): KERNLES_TEST_PRINT_URL=1 prints the sign-in address
+// instead of opening a browser, when the site is on this computer. For any other site it is ignored.
+const printOnly = (site) => process.env.KERNLES_TEST_PRINT_URL === "1" && isLocal(new URL(site));
+
+/** Opens the address in the default browser, with no shell in between (an argument list): true once it is on its way. */
+function openBrowser(url) {
+  const [command, args] =
+    process.platform === "darwin" ? ["open", [url]] : WINDOWS ? ["rundll32", ["url.dll,FileProtocolHandler", url]] : ["xdg-open", [url]];
+  return new Promise((done) => {
+    let child;
+    try {
+      child = spawn(command, args, { stdio: "ignore", detached: !WINDOWS, windowsHide: true });
+    } catch {
+      return done(false);
+    }
+    const starting = setTimeout(() => done(true), 3000); // still starting the browser after 3 s: on its way
+    child.once("error", () => (clearTimeout(starting), done(false)));
+    child.once("exit", (code) => (clearTimeout(starting), done(code === 0)));
+    child.unref();
+  });
+}
+
+const same = (a, b) => {
+  const x = Buffer.from(String(a)), y = Buffer.from(String(b));
+  return x.length === y.length && timingSafeEqual(x, y);
+};
+
+/** The code and the secret it was asked for with, for a token. */
+async function trade(site, code, verifier) {
+  const { status, body } = await request(site, "/auth/cli/token", { method: "POST", json: { code, code_verifier: verifier } });
+  if (status !== 200 || typeof body?.access_token !== "string" || !TOKEN.test(body.access_token)) throw new Failed(`Not signed in: ${reason(body, status)}`);
+  return { token: body.access_token, handle: body.handle };
+}
+
+/**
+ * Listens on 127.0.0.1, on a port the system picks, for one GET /callback?code=&state= with the state sent out (and
+ * the Host it was sent to); anything else is 404. Its code is traded for a token, which `signedIn` saves; then the
+ * browser is sent on to the site's /cli/done (/cli/done?failed=1 if the trade failed, which `stop` reports).
+ */
+async function listen({ site, web, state, verifier, signedIn, stop }) {
+  const server = createServer();
+  server.headersTimeout = 10_000;
+  server.requestTimeout = 30_000;
+  await new Promise((ok, fail) => {
+    server.once("error", fail);
+    server.listen({ host: "127.0.0.1", port: 0, exclusive: true }, ok);
+  });
+  const port = server.address().port;
+  let taken = false;
+  server.on("request", async (req, res) => {
+    const raw = req.url || "";
+    const at = raw.indexOf("?");
+    const query = new URLSearchParams(at < 0 ? "" : raw.slice(at + 1));
+    const [states, codes] = [query.getAll("state"), query.getAll("code")];
+    const ours = !taken && req.method === "GET" && (at < 0 ? raw : raw.slice(0, at)) === "/callback" && req.headers.host === `127.0.0.1:${port}` &&
+      states.length === 1 && same(states[0], state) && codes.length === 1 && CODE.test(codes[0]);
+    if (!ours) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", Connection: "close" }).end("Not found.\n");
       return;
     }
-    if (body?.error === "slow_down") every += 5000;
-    else if (body?.error !== "authorization_pending") throw new Failed(`Not signed in: ${reason(body, status)}`);
+    taken = true;
+    let failed = false;
+    try {
+      const { token, handle } = await trade(site, codes[0], verifier);
+      signedIn(token, handle);
+    } catch (error) {
+      failed = true;
+      stop(error);
+    }
+    res.writeHead(302, { Location: `${web}/cli/done${failed ? "?failed=1" : ""}`, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", Connection: "close" }).end();
+  });
+  return {
+    port,
+    close() {
+      server.close();
+      server.closeIdleConnections?.();
+      setTimeout(() => server.closeAllConnections?.(), 1000).unref();
+    },
+  };
+}
+
+/**
+ * Asks at the terminal for a token, showing * for each character typed or pasted, and checks it with /api/me before
+ * `signedIn` saves it; one that does not work is asked for again. Ctrl-C (or Ctrl-D on an empty line) stops.
+ */
+function askForToken({ site, question, signedIn, stop }) {
+  const input = process.stdin;
+  let typed = "";
+  let active = false;
+  let over = false;
+  const write = (text) => process.stdout.write(text);
+  const ask = (text) => {
+    if (over) return;
+    typed = "";
+    active = true;
+    write(text);
+  };
+  const check = async (token) => {
+    if (!TOKEN.test(token)) return ask("That is not a token (one starts with kl_). Paste it again: ");
+    let answer;
+    try {
+      answer = await request(site, "/api/me", { token });
+    } catch (error) {
+      return ask(`${error.message} Paste it again: `);
+    }
+    if (answer.status === 200 && typeof answer.body?.handle === "string") return void signedIn(token, answer.body.handle);
+    if (answer.status === 401) return ask("That token does not work. Paste another: ");
+    return ask(`Could not check the token: ${reason(answer.body, answer.status)}. Paste it again: `);
+  };
+  const onData = (chunk) => {
+    if (!active) return; // while a token is checked, keys are dropped
+    for (const ch of String(chunk).replace(ESCAPES, "")) {
+      if (ch === "\x03" || (ch === "\x04" && !typed)) {
+        active = false;
+        write("\n");
+        return stop(new Stopped("Stopped. Not signed in."));
+      }
+      if (ch === "\r" || ch === "\n") {
+        if (!typed.trim()) continue;
+        active = false;
+        write("\n");
+        return void check(typed.trim());
+      }
+      if (ch === "\x7f" || ch === "\b") {
+        if (typed) write("\b \b");
+        typed = typed.slice(0, -1);
+      } else if (ch === "\x15") {
+        write("\b \b".repeat(typed.length)); // Ctrl-U
+        typed = "";
+      } else if (ch >= " " && ch <= "~" && typed.length < 300) {
+        typed += ch;
+        write("*");
+      }
+    }
+  };
+  input.setRawMode(true);
+  input.setEncoding("utf8");
+  input.on("data", onData);
+  input.resume();
+  ask(question);
+  return {
+    cancel() {
+      if (over) return;
+      over = true;
+      if (active) write("\n");
+      active = false;
+      input.off("data", onData);
+      input.setRawMode(false);
+      input.pause();
+    },
+  };
+}
+
+async function login(site) {
+  site = site || SITE;
+  const web = webOf(site);
+  const tokenAt = `a token at ${web}/connect`;
+  const tty = Boolean(process.stdin.isTTY && typeof process.stdin.setRawMode === "function");
+  let browser = browserHere();
+  if (!browser && !tty) throw new Failed(`Not signed in: no browser here. Make ${tokenAt} and set KERNLES_TOKEN to it.`);
+
+  let over = false;
+  let settle;
+  const outcome = new Promise((resolve, reject) => (settle = { resolve, reject }));
+  const signedIn = (token, handle) => {
+    if (over) return false;
+    over = true;
+    saveToken({ site, token });
+    settle.resolve(handle);
+    return true;
+  };
+  const stop = (error) => {
+    if (over) return;
+    over = true;
+    settle.reject(error);
+  };
+  const timer = setTimeout(() => stop(new Failed(`Not signed in: no answer in ${LOGIN_MINUTES} minutes. Run npx kernles login again.`)), LOGIN_MINUTES * 60_000);
+  let server = null;
+  let prompt = null;
+  let ended = false;
+  const end = () => {
+    if (ended) return;
+    ended = true;
+    clearTimeout(timer);
+    prompt?.cancel();
+    server?.close();
+  };
+  try {
+    let opened = false;
+    if (browser) {
+      const verifier = randomBytes(32).toString("base64url");
+      const state = randomBytes(16).toString("base64url");
+      const challenge = createHash("sha256").update(verifier).digest("base64url");
+      try {
+        server = await listen({ site, web, state, verifier, signedIn, stop });
+      } catch {
+        browser = false; // nowhere to come back to: the token is the way in
+      }
+      if (server) {
+        const url = `${web}/cli?${new URLSearchParams({ port: String(server.port), state, challenge, client: clientName() })}`;
+        if (printOnly(site)) {
+          console.log(`Sign-in address (test): ${url}`);
+          opened = true;
+        } else if ((opened = await openBrowser(url))) {
+          console.log(`Opened ${new URL(web).host} in your browser to sign in.`);
+        } else {
+          console.log(`Could not open a browser. To sign in, open this address on this computer:\n  ${url}`);
+        }
+      }
+    }
+    if (!browser && !tty) throw new Failed(`Not signed in: no browser here. Make ${tokenAt} and set KERNLES_TOKEN to it.`);
+    const lead = !browser ? `Make ${tokenAt}` : opened ? `No browser? Make ${tokenAt}` : `Or make ${tokenAt}`;
+    if (tty) prompt = askForToken({ site, question: `${lead} and paste it here: `, signedIn, stop });
+    else console.log(`${lead} and set KERNLES_TOKEN to it.`);
+    const handle = await outcome;
+    end();
+    console.log(`Signed in as ${clean(handle || "you")}.`);
+  } finally {
+    end();
   }
-  throw new Failed("The code expired. Run npx kernles login again.");
 }
 
 async function spec(site, dir) {
@@ -246,5 +480,5 @@ async function main() {
 
 main().catch((error) => {
   console.error(`kernles: ${error instanceof Failed || error.code?.startsWith?.("ERR_PARSE_ARGS") ? error.message : error.stack || error}`);
-  process.exitCode = 2;
+  process.exitCode = error instanceof Stopped ? 130 : 2;
 });
