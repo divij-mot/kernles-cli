@@ -15,6 +15,7 @@ import { parseArgs } from "node:util";
 const SITE = "https://api.kernles.com"; // Kernles's API; the site itself is https://kernles.com
 const OLD_SITE = "https://kernles.com"; // where version 0.1.0 sent everything: a token saved for it is the API's
 const MAX_FILE = 1024 * 1024;
+const MAX_ANSWER = 8 * 1024 * 1024; // the largest answer read from the API (the spec is well under 1 MB)
 const WINDOWS = process.platform === "win32";
 
 const HELP = `Kernles from the command line.
@@ -30,8 +31,9 @@ An agent can skip login and set KERNLES_TOKEN to a token made on its owner's acc
 
 class Failed extends Error {}
 
-// What a server sends is printed without control characters, so it cannot move the cursor or recolour the terminal.
-const clean = (text) => String(text).replace(/[\u0000-\u001f\u007f-\u009f]/g, "").slice(0, 500);
+// What a server sends is printed without control or invisible characters (no cursor moves, colours, or text that
+// reads backwards), so it cannot dress itself up in the terminal.
+const clean = (text) => String(text).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "").slice(0, 500);
 
 const isLocal = (url) => ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
 
@@ -103,7 +105,14 @@ async function request(site, path, { method = "GET", token, json, form, headers 
   } catch (error) {
     throw new Failed(`Could not reach ${site} (${clean(error.cause?.code || error.message)}).`);
   }
-  const bytes = Buffer.from(await res.arrayBuffer());
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of res.body ?? []) {
+    size += chunk.length;
+    if (size > MAX_ANSWER) throw new Failed(`${site} sent an answer larger than 8 MB.`);
+    chunks.push(chunk);
+  }
+  const bytes = Buffer.concat(chunks);
   let body = null;
   try {
     body = JSON.parse(bytes.toString("utf8"));
