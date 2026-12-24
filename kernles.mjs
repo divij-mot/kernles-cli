@@ -20,6 +20,7 @@ const WINDOWS = process.platform === "win32";
 const HELP = `Kernles from the command line.
 
   npx kernles login                         sign in: open the address shown, type the code, press Allow
+  npx kernles whoami                        who is signed in here, and today's runs used
   npx kernles spec [--dir DIR]              save today's spec.json, spec.md and machine.txt
   npx kernles submit FILE [--using TEXT]    submit a program to today's chip and wait for its result
   npx kernles logout                        forget the token kept here
@@ -190,6 +191,25 @@ async function submit(site, file, using, noWait) {
   }
 }
 
+async function whoami(site) {
+  let saved;
+  try {
+    saved = readToken(site);
+  } catch (error) {
+    if (error instanceof Failed && error.message.startsWith("Not signed in")) throw new Failed("Not signed in. Run: npx kernles login (or set KERNLES_TOKEN)");
+    throw error;
+  }
+  const { status, body } = await request(saved.site, "/api/me", { token: saved.token });
+  if (status === 401) throw new Failed("Not signed in: that token no longer works. Run: npx kernles login (or set KERNLES_TOKEN)");
+  if (status !== 200 || typeof body?.handle !== "string") throw new Failed(`Could not read your account: ${reason(body, status)}`);
+  console.log(`Signed in as ${clean(body.handle)}.`);
+  const day = body.today;
+  if (Number.isInteger(day?.chipNo) && Number.isInteger(day?.used) && Number.isInteger(day?.limit)) {
+    const best = Number.isInteger(day.bestCycles) ? `, best ${day.bestCycles.toLocaleString("en-US")} cycles` : "";
+    console.log(`Today: No. ${day.chipNo}, ${day.used} of ${day.limit} runs used${best}.`);
+  }
+}
+
 function logout() {
   const file = tokenFile();
   if (!existsSync(file)) return console.log("No token is kept here.");
@@ -210,6 +230,7 @@ async function main() {
   if (command === "login") return login(site);
   if (command === "spec") return spec(site, values.dir);
   if (command === "submit") return submit(site, file, values.using, values["no-wait"]);
+  if (command === "whoami") return whoami(site);
   if (command === "logout") return logout();
   throw new Failed(`Unknown command: ${command}. Run npx kernles --help`);
 }
