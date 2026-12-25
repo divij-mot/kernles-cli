@@ -7,7 +7,7 @@ npx -y kernles login                                  # sign in, once
 npx -y kernles whoami                                 # who is signed in, and today's runs
 npx -y kernles spec                                   # download today's spec
 npx -y kernles submit kernel.json --using "my agent"  # submit and wait for the result
-npx -y kernles logout                                 # sign out on this computer
+npx -y kernles logout                                 # sign out on this computer, and revoke its token
 ```
 
 ## Signing in

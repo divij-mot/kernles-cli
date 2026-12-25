@@ -29,9 +29,9 @@ const HELP = `Kernles from the command line.
   npx kernles whoami                        who is signed in here, and today's runs used
   npx kernles spec [--dir DIR]              save today's spec.json, spec.md and machine.txt
   npx kernles submit FILE [--using TEXT]    submit a program to today's chip and wait for its result
-  npx kernles logout                        forget the token kept here
+  npx kernles logout                        revoke the token kept here, and forget it
 
-Options: --site URL (another API, for development), --no-wait (submit without waiting).
+Options: --site URL (another API, for development), --no-wait (submit without waiting), --version.
 An agent can skip login and set KERNLES_TOKEN to a token made on its owner's account page.`;
 
 class Failed extends Error {}
@@ -92,13 +92,13 @@ function saveToken(saved) {
 
 // Requests ---------------------------------------------------------------------------------------------
 
-async function request(site, path, { method = "GET", token, json, form, headers = {} } = {}) {
+async function request(site, path, { method = "GET", token, json, form, headers = {}, timeout = 120_000 } = {}) {
   let res;
   try {
     res = await fetch(site + path, {
       method,
       redirect: "manual", // a redirect is refused: the token goes to the site and nowhere else
-      signal: AbortSignal.timeout(120_000),
+      signal: AbortSignal.timeout(timeout),
       headers: {
         Accept: "application/json",
         ...(json ? { "Content-Type": "application/json" } : {}),
@@ -453,11 +453,37 @@ async function whoami(site) {
   }
 }
 
-function logout() {
+async function logout() {
   const file = tokenFile();
   if (!existsSync(file)) return console.log("No token is kept here.");
+  let saved = null;
+  try {
+    saved = JSON.parse(readFileSync(file, "utf8"));
+    saved.site = siteOf(saved.site);
+    if (saved.site === OLD_SITE) saved.site = SITE;
+    if (typeof saved.token !== "string" || !TOKEN.test(saved.token)) saved = null;
+  } catch {
+    saved = null; // damaged: forgotten, with nothing to revoke
+  }
+  let revoked = false;
+  if (saved) {
+    try {
+      // The token revokes itself, at the site it was made for (DELETE /api/me/token). 401: it worked nowhere already.
+      const { status } = await request(saved.site, "/api/me/token", { method: "DELETE", token: saved.token, timeout: 15_000 });
+      revoked = status === 204 || status === 401;
+    } catch {} // the site could not be reached
+  }
   unlinkSync(file);
-  console.log("Signed out here. Revoke the token on your account page too.");
+  console.log(revoked ? "Signed out: the token is revoked." : "Signed out here. Revoke the token on your account page.");
+}
+
+/** The version in package.json beside this file. */
+function version() {
+  try {
+    return JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version;
+  } catch {
+    return "unknown";
+  }
 }
 
 // Main ---------------------------------------------------------------------------------------------------
@@ -465,9 +491,17 @@ function logout() {
 async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
-    options: { site: { type: "string" }, dir: { type: "string" }, using: { type: "string" }, "no-wait": { type: "boolean" }, help: { type: "boolean", short: "h" } },
+    options: {
+      site: { type: "string" },
+      dir: { type: "string" },
+      using: { type: "string" },
+      "no-wait": { type: "boolean" },
+      help: { type: "boolean", short: "h" },
+      version: { type: "boolean", short: "v" },
+    },
   });
   const [command, file] = positionals;
+  if (values.version) return console.log(version());
   const site = values.site && siteOf(values.site);
   if (values.help || !command) return console.log(HELP);
   if (command === "login") return login(site);
